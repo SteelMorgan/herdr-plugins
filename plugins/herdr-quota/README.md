@@ -1,11 +1,10 @@
 # Herdr Quota
 
-Live Herdr pane for Codex and Claude subscription limits plus the DeepSeek API
-balance. Kimi, GLM and Qwen collectors remain in source but are disabled and
-omitted from the live dashboard and quota snapshots while those subscriptions
-are not monitored.
+Live Herdr pane for Codex, Kimi and Qwen usage plus the DeepSeek API balance.
+Claude, MiMo and GLM are disabled at the owner's request. Disabled collector
+implementations and credentials remain available for explicit future re-enabling.
 
-## MiMo (Token Plan)
+## MiMo (Token Plan; disabled)
 
 MiMo uses a **billing-month** budget (from `tokenPlan/detail` `currentPeriodEnd`,
 e.g. 5th–5th — not the calendar 1st). The dashboard shows two rows:
@@ -65,11 +64,9 @@ plugins/herdr-quota/bin/capture-mimo-cookies.sh --stdin
 Secrets land in `plugins/herdr-quota/.secrets/mimo-web-session.json` (0600).
 When cookies are present the collector prefers them over `.env`.
 
-## Kimi support (disabled)
+## Kimi support (enabled)
 
-The Kimi collector and token handling remain in source, but are not run or
-shown in the live dashboard or quota snapshots while this subscription is not
-monitored. If re-enabled, the collector reads the shared membership balance
+The Kimi collector is enabled. It reads the shared membership balance
 from the web `MembershipService/GetSubscriptionStats` endpoint and renders it
 as `monthly`, including the reset countdown. The browser-derived web credential
 is kept in `plugins/herdr-quota/.secrets/kimi-web-token.json`; that directory is
@@ -78,11 +75,16 @@ through Kimi's refresh endpoint without being logged. If the web credential is
 not available, the collector falls back to the optional `totalQuota` value
 from Kimi Code `/usages`.
 
-## Qwen support (disabled)
+## Qwen / Alibaba Token Plan (enabled)
 
-The Qwen collector and cookie-refresh implementation remain in the source for
-possible future use, but the dashboard does not run or display them and the
-refresh action is disabled.
+The live collector uses the signed-in official Bailian CLI (`bl`), not browser
+cookies. Run `bl auth login --console --console-site international --no-browser`
+once to authorize. The collector calls `bl usage token-plan --console-region
+ap-southeast-1 --console-site international --output json` every dashboard refresh.
+Only reported quota windows are rendered; fractional spent ratios are multiplied
+by 100 and millisecond reset timestamps are converted to seconds. The monthly
+billing-cycle duration is not guessed. CLI credentials and raw errors are never
+exported. Existing browser collector helpers remain unused.
 
 ## GLM support (disabled)
 

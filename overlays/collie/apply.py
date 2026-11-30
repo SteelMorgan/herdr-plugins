@@ -49,3 +49,39 @@ elif new not in s or helper not in s:
 test = pathlib.Path(__file__).with_name('narrow-goal.test.ts').read_text()
 (root / 'web/src/lib/harness/codex/narrow-goal.local.test.ts').write_text(test)
 print('Collie narrow-goal overlay applied:', root)
+
+# Local Hermes overlay: support the medical-staff glyph in the installed classic CLI.
+# Preserve the old glyph for older Hermes builds. Fail closed on upstream grammar changes.
+import json
+profile_path = root / 'web/src/lib/surface/profiles/hermes.json'
+profile = json.loads(profile_path.read_text())
+idle = profile['idle']
+for frame in [idle['frame'], *idle['frameAlternates']]:
+    pattern = frame['prompt']['pattern']
+    if '☤' not in pattern:
+        sys.exit('Hermes overlay: upstream prompt grammar changed; inspect before updating.')
+    frame['prompt']['pattern'] = pattern.replace('☤', '☤⚕') if '⚕' not in pattern else pattern
+pattern = idle['runningRows'][0]
+if pattern.startswith('^☤'):
+    idle['runningRows'][0] = pattern.replace('^☤', '^[☤⚕]', 1)
+elif not pattern.startswith('^[☤⚕]'):
+    sys.exit('Hermes overlay: upstream running-row grammar changed; inspect before updating.')
+profile_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + '\n')
+chrome_path = root / 'web/src/lib/harness/hermes/chrome.ts'
+chrome = chrome_path.read_text()
+if '["⚕", "running"]' not in chrome:
+    anchor = '  ["☤", "running"],'
+    if chrome.count(anchor) != 1:
+        sys.exit('Hermes overlay: upstream state grammar changed; inspect before updating.')
+    chrome_path.write_text(chrome.replace(anchor, anchor + '\n  ["⚕", "running"],'))
+markers_path = root / 'web/src/lib/harness/hermes/markers.ts'
+markers = markers_path.read_text()
+old_status = 'export const STATUS_BAR = /^ ?(?:[^│☤]{1,20} │ )?☤ \\S/;'
+new_status = 'export const STATUS_BAR = /^ ?(?:[^│☤⚕]{1,20} │ )?[☤⚕] \\S/;'
+if old_status in markers:
+    markers_path.write_text(markers.replace(old_status, new_status))
+elif new_status not in markers:
+    sys.exit('Hermes overlay: upstream status grammar changed; inspect before updating.')
+(root / 'web/src/lib/harness/hermes-staff.local.test.ts').write_text(
+    pathlib.Path(__file__).with_name('hermes-staff.test.ts').read_text())
+print('Collie Hermes medical-staff overlay applied:', root)

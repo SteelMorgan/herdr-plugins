@@ -98,8 +98,9 @@ class Provider:
 class Store:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        # Kimi, GLM and Qwen collectors stay in source but are disabled in the live dashboard.
-        self.items = {name: Provider(name) for name in ("CODEX", "CLAUDE", "MIMO", "DEEPSEEK API")}
+        # Claude is temporarily disabled at the owner's request.
+        # MiMo and GLM collectors stay in source but are disabled.
+        self.items = {name: Provider(name) for name in ("CODEX", "KIMI", "QWEN", "DEEPSEEK API")}
 
     def put(self, provider: Provider) -> None:
         now = time.time()
@@ -232,12 +233,159 @@ def format_window_reset(window: Window, compact: bool) -> tuple[str, int]:
     return truncate(format_countdown(reset_seconds, compact=compact), reset_width), reset_width
 
 
+def _detached_spawn_kwargs() -> dict[str, Any]:
+    """Start the probe in its own process group so the whole tree can be stopped."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_WIN_JOB: dict[str, Any] | None = None
+
+
+def _windows_job_api() -> dict[str, Any] | None:
+    """Lazily build the kernel32 job-object glue once per process."""
+    global _WIN_JOB
+    if _WIN_JOB is not None:
+        return _WIN_JOB
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _BasicLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class _ExtendedLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInformation),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        _WIN_JOB = {"ctypes": ctypes, "kernel32": kernel32, "info": _ExtendedLimitInformation}
+    except Exception:
+        return None
+    return _WIN_JOB
+
+
+def _windows_job_for(proc: subprocess.Popen) -> Any:
+    """Put a fresh probe into a kill-on-close job so its whole tree dies with it.
+
+    ``codex`` on Windows resolves to the npm shim, so one probe runs
+    ``cmd.exe -> node.exe -> codex.exe``. ``Popen.terminate()`` kills only the
+    direct child, which left a node/codex pair behind on every refresh
+    (300 s cadence => 288 pairs and ~12 GB of commit per day).
+    """
+    api = _windows_job_api()
+    if not api:
+        return None
+    ctypes = api["ctypes"]
+    kernel32 = api["kernel32"]
+    try:
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = api["info"]()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+                job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _terminate_process_tree(proc: subprocess.Popen, job: Any = None) -> None:
+    """Stop the app-server together with every child it spawned."""
+    if os.name == "nt":
+        api = _windows_job_api() if job is not None else None
+        if job is not None and api is not None:
+            api["kernel32"].TerminateJobObject(job, 1)
+            api["kernel32"].CloseHandle(job)
+        elif proc.poll() is None:
+            # Job objects unavailable: ask Windows to stop the tree without blocking on taskkill.
+            subprocess.Popen(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return
+    if proc.poll() is not None:
+        return
+    # POSIX: EOF on stdin is the documented shutdown path, then SIGTERM the group.
+    try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+
+
 def _codex_collect_once(binary: str) -> Provider:
     provider = Provider("CODEX")
     proc = subprocess.Popen(
         [binary, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, text=True, bufsize=1,
+        stderr=subprocess.DEVNULL, text=True, bufsize=1, **_detached_spawn_kwargs(),
     )
+    job = _windows_job_for(proc) if os.name == "nt" else None
     try:
         assert proc.stdin and proc.stdout
         messages = (
@@ -289,11 +437,7 @@ def _codex_collect_once(binary: str) -> Provider:
     except Exception as exc:
         provider.status, provider.error = "error", str(exc)
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _terminate_process_tree(proc, job)
     return provider
 
 
@@ -929,11 +1073,51 @@ def _qwen_collect_once(cookie: str) -> Provider:
     return provider
 
 
+def parse_alibaba_cli_usage(payload: object) -> Provider:
+    provider = Provider("QWEN", plan="Alibaba Token Plan · Bailian CLI")
+    if not isinstance(payload, dict):
+        provider.status, provider.error = "error", "invalid Bailian quota response"
+        return provider
+    for prefix, label, duration in (
+        ("per5Hour", "5 hour", 300),
+        ("per1Week", "weekly", 10080),
+        ("per1Month", "monthly", None),
+    ):
+        ratio = payload.get(prefix + "Percentage")
+        reset = payload.get(prefix + "ResetTime")
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 <= ratio <= 1:
+            continue
+        reset_seconds = int(reset / 1000) if isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > 0 else None
+        provider.windows.append(Window(label, round(ratio * 100), reset_seconds, duration))
+        provider.details.append(f"{label}: {ratio * 100:.3f}% spent")
+    if not provider.windows:
+        provider.status, provider.error = "empty", "no Token Plan quota returned"
+    else:
+        provider.status = "depleted" if any(w.used_percent >= 100 for w in provider.windows) else "ok"
+    return provider
+
+
 def qwen_collect() -> Provider:
-    cookie = load_qwen_cookie()
-    if not cookie:
-        return Provider("QWEN", status="unconfigured", error="run the refresh-qwen action and log in")
-    return collect_with_retry(lambda: _qwen_collect_once(cookie))
+    binary = find_binary("bl")
+    if not binary:
+        return Provider("QWEN", status="unconfigured", error="Bailian CLI missing")
+    allowed = {"PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+    env = {key: value for key, value in os.environ.items() if key in allowed}
+    try:
+        result = subprocess.run(
+            [binary, "usage", "token-plan", "--console-region", "ap-southeast-1",
+             "--console-site", "international", "--output", "json"],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        if result.returncode:
+            return Provider("QWEN", status="error", error="Bailian quota failed; check console login")
+        return parse_alibaba_cli_usage(json.loads(result.stdout))
+    except subprocess.TimeoutExpired:
+        return Provider("QWEN", status="error", error="Bailian quota timeout")
+    except (OSError, ValueError):
+        return Provider("QWEN", status="error", error="Bailian quota unavailable")
+
 
 
 def plugin_config_path() -> Path:
@@ -1763,10 +1947,10 @@ def refresh(store: Store, flag: list[bool]) -> None:
     flag[0] = True
     collectors = (
         codex_collect,
-        claude_collect,
-        mimo_collect,
-        # kimi_collect,  # Disabled while this subscription is not monitored.
-        # qwen_collect,  # Intentionally disabled; keep the implementation for a possible re-enable.
+        # claude_collect,  # Temporarily disabled at the owner's request.
+        # mimo_collect,  # Disabled at the owner's request.
+        kimi_collect,
+        qwen_collect,
         # glm_collect,  # Disabled while this subscription is not monitored.
         deepseek_collect,
     )
@@ -1791,10 +1975,10 @@ def diagnose() -> int:
     env = load_plugin_env()
     checks = {
         "codex": find_binary("codex") or "missing",
-        "claude": find_binary("claude") or "missing",
-        "mimo_cookie": "configured" if load_mimo_web_cookies() else "missing",
-        "mimo_key": "configured" if (os.environ.get("MIMO_API_KEY") or load_plugin_env().get("MIMO_API_KEY") or load_mimo_key()) else "missing",
-        "mimo_monthly": load_plugin_env().get("MIMO_MONTHLY_USED_PERCENT") or os.environ.get("MIMO_MONTHLY_USED_PERCENT") or "unset",
+        "claude": "disabled by owner",
+        "mimo": "disabled by owner",
+        "kimi_cli": find_binary("kimi") or "missing",
+        "alibaba_cli": find_binary("bl") or "missing",
         "deepseek_key": "configured" if os.environ.get("DEEPSEEK_API_KEY") or env.get("DEEPSEEK_API_KEY") else "missing",
         "plugin_config": os.environ.get("HERDR_PLUGIN_CONFIG_DIR", "not provided"),
     }

@@ -77,6 +77,23 @@ class OverviewContracts(unittest.TestCase):
         data,now=healthy();data['groups']['backups']['data']['active_tasks']=1
         self.assertIn('ИДЁТ',self.frame(data,now))
 
+    def test_windows_coverage_denominator_follows_the_published_set(self):
+        data,now=healthy();data['windows_backup']['VerifiedFiles']=7
+        data['groups']['backups']['data']['expected_files']=7
+        self.assertIn('7/7',self.frame(data,now))
+
+    def test_windows_coverage_denominator_grows_with_expected_vms(self):
+        data,now=healthy();data['windows_backup']['VerifiedFiles']=7
+        data['groups']['backups']['data']['expected_vms']=[100,110,111,200,201,300]
+        data['groups']['backups']['data']['expected_files']=7
+        frame=self.frame(data,now)
+        self.assertIn('7/7',frame)
+        self.assertIn('Windows D:',frame)
+
+    def test_windows_coverage_falls_back_to_vms_plus_host(self):
+        data,now=healthy();data['windows_backup']['VerifiedFiles']=2
+        self.assertIn('2/2',self.frame(data,now))
+
     def test_read_only_filesystem_is_critical(self):
         data,now=healthy();data['groups']['storage']['data']['filesystems'][0]['readonly']=True
         frame=self.frame(data,now)

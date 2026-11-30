@@ -13,3 +13,21 @@ Explicit deletion/reinstallation of the plugin replaces its Git repository and h
 Regression checks: 1294 passing Codex tests (6 existing todo cases), frontend typecheck, and production frontend build. The test includes the narrow footer's exact ANSI styling, preservation of a wrapped PAM draft on goal pause, and refusal checks for unpainted text, menu-like text, a non-truncated field, shared colours and a missing composer.
 
 Rollback: remove the two added hooks, restore `web/src/lib/harness/codex/markers.ts` from the selected upstream revision, remove `web/src/lib/harness/codex/narrow-goal.local.test.ts`, and rebuild the frontend. Keep the durable copy until rollback is verified. The pre-change deployed web bundle is backed up under the durable directory as `web-dist-before-narrow-goal`.
+
+
+## Hermes medical-staff marker compatibility (2026-10-28)
+
+Collie 1.24.1 expects the older Hermes `☤` working prompt and status marker.
+The installed VM200 Admin runtime (`/opt/hermes-admin/current/runtime/hermes_cli/cli_tui_mixin.py`)
+uses `⚕` for `_agent_running`; its status bar uses the same symbol. The old profile
+therefore reads the running input as no-match, while the idle `❯` input still works.
+
+`apply.py` now also accepts both exact glyphs in the Hermes Surface profile (wide
+and narrow frames, running rows), legacy prompt states and status extraction. The
+existing checkout hooks apply both overlays after updates. Modal/secret/voice
+states, version trust and send probing are unchanged. `hermes-staff.test.ts` pins
+running/idle/draft screens and refusal on approvals, choices, pickers and exited
+shells. No live prompt or test message is sent to Hermes to validate this patch.
+
+Validation on Collie 1.24.1: Hermes suites 3583 passed, 7 existing todo; Surface
+corpus suite 640 passed. Production build/typechecks must pass before restart.

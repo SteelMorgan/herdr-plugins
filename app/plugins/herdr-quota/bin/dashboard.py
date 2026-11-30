@@ -269,12 +269,159 @@ def format_window_reset(window: Window, compact: bool) -> tuple[str, int]:
     return truncate(format_countdown(reset_seconds, compact=compact), reset_width), reset_width
 
 
+def _detached_spawn_kwargs() -> dict[str, Any]:
+    """Start the probe in its own process group so the whole tree can be stopped."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_WIN_JOB: dict[str, Any] | None = None
+
+
+def _windows_job_api() -> dict[str, Any] | None:
+    """Lazily build the kernel32 job-object glue once per process."""
+    global _WIN_JOB
+    if _WIN_JOB is not None:
+        return _WIN_JOB
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _BasicLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class _ExtendedLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInformation),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        _WIN_JOB = {"ctypes": ctypes, "kernel32": kernel32, "info": _ExtendedLimitInformation}
+    except Exception:
+        return None
+    return _WIN_JOB
+
+
+def _windows_job_for(proc: subprocess.Popen) -> Any:
+    """Put a fresh probe into a kill-on-close job so its whole tree dies with it.
+
+    ``codex`` on Windows resolves to the npm shim, so one probe runs
+    ``cmd.exe -> node.exe -> codex.exe``. ``Popen.terminate()`` kills only the
+    direct child, which left a node/codex pair behind on every refresh
+    (300 s cadence => 288 pairs and ~12 GB of commit per day).
+    """
+    api = _windows_job_api()
+    if not api:
+        return None
+    ctypes = api["ctypes"]
+    kernel32 = api["kernel32"]
+    try:
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = api["info"]()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+                job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _terminate_process_tree(proc: subprocess.Popen, job: Any = None) -> None:
+    """Stop the app-server together with every child it spawned."""
+    if os.name == "nt":
+        api = _windows_job_api() if job is not None else None
+        if job is not None and api is not None:
+            api["kernel32"].TerminateJobObject(job, 1)
+            api["kernel32"].CloseHandle(job)
+        elif proc.poll() is None:
+            # Job objects unavailable: ask Windows to stop the tree without blocking on taskkill.
+            subprocess.Popen(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return
+    if proc.poll() is not None:
+        return
+    # POSIX: EOF on stdin is the documented shutdown path, then SIGTERM the group.
+    try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+
+
 def _codex_collect_once(binary: str) -> Provider:
     provider = Provider("CODEX")
     proc = subprocess.Popen(
         [binary, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, text=True, bufsize=1,
+        stderr=subprocess.DEVNULL, text=True, bufsize=1, **_detached_spawn_kwargs(),
     )
+    job = _windows_job_for(proc) if os.name == "nt" else None
     try:
         assert proc.stdin and proc.stdout
         messages = (
@@ -339,11 +486,7 @@ def _codex_collect_once(binary: str) -> Provider:
     except Exception as exc:
         provider.status, provider.error = "error", str(exc)
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _terminate_process_tree(proc, job)
     return provider
 
 

@@ -190,10 +190,14 @@ def overview(data, busy, width, height, d, now=None):
     oldest=min((x['completed_at'] for x in archives if x.get('completed_at')),default=None)
     all_backups=bool(archives) and all(x.get('completed_at') and now-x['completed_at']<=24*3600 and x.get('identity_matches') for x in archives)
     completed=win.get('CompletedAt','')
+    # Denominator is "what must be there": the publisher's file count, or VMs+host offline.
+    expected=backup.get('expected_files') or (len(archives)+1 if archives else None)
+    verified=win.get('VerifiedFiles')
+    coverage=(str(verified) if verified is not None else '—')+('/'+str(expected) if expected else '')
     backup_rows=[paint('VM: '+age(oldest)+' назад  ')+flag(all_backups,'backups')+paint('  предел 24 ч',DIM),
                  paint(vm_age or 'Архивы VM: нет данных',DIM),
                  paint('Windows D: ')+paint('● СКОПИРОВАНО' if same else '● ПРОВЕРИТЬ',GREEN if same and fresh('backups') else YELLOW)
-                 +paint('  '+(completed[8:10]+'.'+completed[5:7]+' '+completed[11:16] if completed else '—')+' · '+str(win.get('VerifiedFiles','—'))+'/6',DIM),
+                 +paint('  '+(completed[8:10]+'.'+completed[5:7]+' '+completed[11:16] if completed else '—')+' · '+coverage,DIM),
                  paint('Хост '+age(backup.get('host_completed_at'))+' · расписание '+str(enabled)+'/'+str(len(jobs))+' · запуск '+('OK' if last_task.get('status')=='OK' else 'СБОЙ' if last_task else '—'),YELLOW if last_task and last_task.get('status')!='OK' else DIM)]
     lw=(width-2)//2;rw=width-2-lw
     sections=[('ДИСКИ И МЕСТО',disk_rows,'SMART '+aged('smart')),

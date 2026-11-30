@@ -1,5 +1,7 @@
 # Issue draft: App UI freezes while a managed machine is unreachable
 
+Filed: https://github.com/herdrdev/herdr/issues/6015 (2026-11-15, via steel-code-agent)
+
 **Suggested title:** Chat input / UI freezes in ~10s chunks when any managed machine is unreachable — machine probes appear synchronous and serialized
 
 ## Environment

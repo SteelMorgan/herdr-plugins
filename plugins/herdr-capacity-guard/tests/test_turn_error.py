@@ -78,12 +78,12 @@ class TurnErrorDetectionTests(unittest.TestCase):
             guard.recent_turn_error(turn_tail() + "\n❯ Продолжить\n● Готово.\n")
         )
 
-    def test_other_turn_errors_are_not_retried(self):
+    def test_other_turn_errors_are_retried(self):
         text = turn_tail().replace(
             "The engine is currently overloaded, please try again later",
             "Authentication failed",
         )
-        self.assertIsNone(guard.recent_turn_error(text))
+        self.assertIsNotNone(guard.recent_turn_error(text))
 
 
 class TurnErrorHandlingTests(unittest.TestCase):

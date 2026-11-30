@@ -503,14 +503,9 @@ def recent_turn_error(text: str) -> str | None:
 
     found = None
     for index, line in enumerate(lines):
-        if "turnerror" in compact(line):
+        if re.match(r"^\s*(?:[─━—-]+\s*)?turn\s+error\s*·", line, re.IGNORECASE):
             found = index
     if found is None:
-        return None
-
-    detail = compact(TURN_ERROR_DETAIL)
-    window = "".join(compact(line) for line in lines[found:found + 4])
-    if detail not in window and not TURN_ERROR_API_ERROR.search(window):
         return None
 
     # A later transcript row means this error is no longer the latest turn.

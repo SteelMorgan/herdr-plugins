@@ -158,9 +158,28 @@ def task_file_tail(path):
         return f.read().decode('utf-8',errors='replace')
 
 
+def expected_backup_vmids():
+    """Which VMs must have an archive: the publisher's own set, never a literal.
+
+    The export is authoritative because the pull validates exactly that manifest;
+    the per-VM state markers are the offline fallback when the export is unreadable.
+    """
+    try:
+        d=json.loads(Path('/var/lib/gbig-backup-export/latest.json').read_text())
+        ids=set()
+        for v in d.get('vmids') or []:
+            try:ids.add(int(v))
+            except (TypeError,ValueError):pass
+        if ids:return sorted(ids)
+    except (OSError,ValueError):pass
+    try:
+        return sorted(int(p.stem) for p in Path('/var/lib/gbig-backup-state').glob('*.json') if p.stem.isdigit())
+    except OSError:return []
+
+
 def backups():
-    rows=[]
-    for vmid in [100,110,111,200,201]:
+    vmids=expected_backup_vmids();rows=[]
+    for vmid in vmids:
         path=Path(f'/var/lib/gbig-backup-state/{vmid}.json')
         try:
             d=json.loads(path.read_text());s=Path(d['path']).stat()
@@ -168,11 +187,14 @@ def backups():
             rows.append({'vmid':vmid,'completed_at':d.get('completed_at'),'bytes':d.get('bytes'),
                          'identity_matches':identity,'checksum_recorded':bool(d.get('sha256'))})
         except (OSError,ValueError,KeyError):rows.append({'vmid':vmid,'error':'backup marker/file unavailable'})
-    export=Path('/var/lib/gbig-backup-export/latest.json');published=None;host=None
+    export=Path('/var/lib/gbig-backup-export/latest.json');published=None;host=None;expected_files=None
     try:
         d=json.loads(export.read_text());published=d.get('generated_at')
-        host=next((r.get('completed_at') for r in d.get('files',[]) if r.get('kind')=='proxmox-host-config'),None)
+        files=d.get('files') or []
+        host=next((r.get('completed_at') for r in files if r.get('kind')=='proxmox-host-config'),None)
+        expected_files=len(files) or None
     except (OSError,ValueError):pass
+    if not expected_files:expected_files=(len(vmids)+1) if vmids else None
     jobs=[];jobs_error=None
     try:
         # Read the verified local PVE job format; no Perl/API process per refresh.
@@ -191,8 +213,9 @@ def backups():
     try:
         last_task,active_tasks=parse_backup_tasks(task_file_tail('/var/log/pve/tasks/index'),task_file_tail('/var/log/pve/tasks/active'))
     except OSError as e:history_error=str(e)[:120]
-    return {'vms':rows,'published_at':published,'host_completed_at':host,'jobs':jobs,'jobs_error':jobs_error,
-            'last_task':last_task,'active_tasks':active_tasks,'task_history_error':history_error,'task_index_version':1}
+    return {'vms':rows,'expected_vms':vmids,'expected_files':expected_files,
+            'published_at':published,'host_completed_at':host,'jobs':jobs,'jobs_error':jobs_error,
+            'last_task':last_task,'active_tasks':active_tasks,'task_history_error':history_error,'task_index_version':2}
 
 
 def apps():

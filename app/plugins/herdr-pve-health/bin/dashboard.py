@@ -156,7 +156,7 @@ class Store:
         except (OSError,ValueError):self.data={'groups':{}}
         if self.data.get('config_id')!=CONFIG_ID:self.data={'groups':{},'config_id':CONFIG_ID}
         self.data.setdefault('groups',{})
-        if (self.data['groups'].get('backups',{}).get('data') or {}).get('task_index_version')!=1:
+        if (self.data['groups'].get('backups',{}).get('data') or {}).get('task_index_version')!=2:
             self.data['groups'].pop('backups',None)
     def snapshot(self):
         with self.lock:return json.loads(json.dumps(self.data)),self.busy
@@ -277,7 +277,7 @@ def lines(data,now,width):
     jobs=backup.get('jobs',[]);enabled=sum(bool(x.get('enabled',True)) for x in jobs)
     add(f" BACKUP jobs {enabled}/{len(jobs)} enabled | published {age(backup.get('published_at'),now)} | last {(backup.get('last_task') or {}).get('status','unknown')[:35]} | active {backup.get('active_tasks','--')} | limit 24h",YELLOW if not enabled or backup.get('jobs_error') else MUTED)
     win=data.get('windows_backup') or {};same=win.get('ServerGeneratedAt')==backup.get('published_at') and win.get('Status')=='success'
-    add(f" WINDOWS D: {win.get('Status','unknown')} {win.get('CompletedAt','--')[:19]} | verified {win.get('VerifiedFiles','--')}/6 | {'latest published set copied' if same else 'not matched to current export'}",TEXT if same else YELLOW)
+    add(f" WINDOWS D: {win.get('Status','unknown')} {win.get('CompletedAt','--')[:19]} | verified {win.get('VerifiedFiles','--')}/{backup.get('expected_files','--')} | {'latest published set copied' if same else 'not matched to current export'}",TEXT if same else YELLOW)
     errs=group('errors') or {};counts=errs.get('counts',{})
     add(f" KERNEL(30m/max80) I/O {counts.get('io','--')} OOM {counts.get('oom','--')} resets {counts.get('reset','--')} read-only {counts.get('readonly','--')} | sample {stamp('errors')}",RED if any(counts.values()) else TEXT if fresh('errors') else YELLOW)
     if data.get('ssh_error'):add(' SSH ERROR: '+data['ssh_error'],RED)
