@@ -75,6 +75,20 @@ AGENTS_CACHE: list[dict[str, Any]] = []
 AGENTS_CACHE_LOCK = threading.Lock()
 AGENTS_CACHE_AT = 0.0
 CURRENT_EVENTS_PROCESS: subprocess.Popen | None = None
+# Bounded reconnect. A core or a managed machine that is down must not be
+# hammered: a handful of attempts with growing delays, then the guard suspends
+# and waits for a manual kick (``guard.py kick`` or the plugin's Kick action).
+RECONNECT_DELAYS_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0)
+KICK_FILE = "kick"
+CONNECTION_FILE = "connection.json"
+SUSPENDED = threading.Event()
+# A machine that stops answering must not be hit on every scan: five
+# consecutive failed calls pause that machine until a manual kick. Calls for a
+# paused machine fail fast (no `hc`, no SSH, no `herdr-core connect`).
+HC_FAILURE_LIMIT = 5
+MACHINE_FAILURES: dict[str, int] = {}
+MACHINE_PAUSED: set[str] = set()
+HC_FAILURE_LOCK = threading.Lock()
 
 
 def state_dir() -> Path:
@@ -85,12 +99,147 @@ def log(message: str) -> None:
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}", flush=True)
 
 
+def connection_state_path() -> Path:
+    return state_dir() / CONNECTION_FILE
+
+
+def write_connection_state(
+    state: str,
+    *,
+    attempt: int = 0,
+    next_at: float | None = None,
+    reason: str | None = None,
+) -> None:
+    """Publish the connection state so ``status`` and the mod can show it."""
+    payload: dict[str, Any] = {
+        "state": state,
+        "attempt": attempt,
+        "updated_at": time.time(),
+    }
+    if next_at is not None:
+        payload["next_at"] = next_at
+    if reason:
+        payload["reason"] = reason
+    path = connection_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+    except OSError as exc:
+        log(f"could not write connection state: {exc}")
+
+
+def read_connection_state() -> dict[str, Any]:
+    try:
+        return json.loads(connection_state_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def kick_requested() -> bool:
+    return (state_dir() / KICK_FILE).exists()
+
+
+def clear_kick() -> None:
+    try:
+        (state_dir() / KICK_FILE).unlink()
+    except OSError:
+        pass
+
+
+def request_kick() -> None:
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / KICK_FILE).write_text(f"{time.time()}\n", encoding="ascii")
+
+
+def wait_for_kick(directory: Path) -> bool:
+    """Block until a manual kick arrives; False when the guard must stop."""
+    while not STOP.is_set():
+        if herdr_app.stop_requested(directory):
+            return False
+        if kick_requested():
+            clear_kick()
+            resume_paused_machines()
+            log("manual kick received; reconnecting")
+            return True
+        if STOP.wait(1):
+            return False
+    return False
+
+
 # --------------------------------------------------------------------------
 # Transport: hc instead of the TUI socket API
 
 
+def _machine_of(args: tuple[str, ...]) -> str | None:
+    """Machine an hc call targets: ``dev/t3`` or ``--on dev``; None = local."""
+    for index, argument in enumerate(args):
+        if argument == "--on" and index + 1 < len(args):
+            return args[index + 1]
+        if argument.startswith("-") or argument.startswith("/"):
+            continue
+        head, separator, tail = argument.partition("/")
+        if separator and head and tail:
+            return head
+    return None
+
+
+def machine_paused(machine: str | None) -> bool:
+    return bool(machine) and machine in MACHINE_PAUSED
+
+
+def record_hc_failure(machine: str | None, reason: str = "") -> None:
+    if not machine:
+        return
+    with HC_FAILURE_LOCK:
+        count = MACHINE_FAILURES.get(machine, 0) + 1
+        MACHINE_FAILURES[machine] = count
+        if count < HC_FAILURE_LIMIT:
+            return
+        MACHINE_PAUSED.add(machine)
+    text = f"{count} consecutive hc failures for machine {machine}"
+    if reason:
+        text += f" (last: {reason[:120]})"
+    write_connection_state(
+        "suspended",
+        attempt=count,
+        reason=f"{text}; manual kick required",
+    )
+    log(f"{text}; pausing machine until a manual kick")
+
+
+def record_hc_success(machine: str | None) -> None:
+    if not machine:
+        return
+    with HC_FAILURE_LOCK:
+        MACHINE_FAILURES.pop(machine, None)
+
+
+def resume_paused_machines() -> None:
+    with HC_FAILURE_LOCK:
+        paused = sorted(MACHINE_PAUSED)
+        MACHINE_PAUSED.clear()
+        MACHINE_FAILURES.clear()
+        SUSPENDED.clear()
+    if paused:
+        write_connection_state("connected")
+        log(f"manual kick received; resuming machines: {', '.join(paused)}")
+
+
 def hc_cli(*args: str, timeout: float = 15) -> Any:
-    return herdr_app.hc(*args, timeout=timeout)
+    machine = _machine_of(args)
+    if machine_paused(machine):
+        # Fail fast: a paused machine must not spawn another hc/SSH/connect.
+        raise RuntimeError(f"machine {machine} is paused until a manual kick")
+    try:
+        result = herdr_app.hc(*args, timeout=timeout)
+    except Exception as exc:
+        record_hc_failure(machine, str(exc))
+        raise
+    record_hc_success(machine)
+    return result
 
 
 def scan_interval(machines: list[dict[str, Any]]) -> int:
@@ -590,6 +739,8 @@ def run_turn_retry(pane_id: str, scheduled_at: float) -> None:
 
 def inspect_idle_pane(pane_id: str) -> None:
     """Reconcile on idle events and periodic scans, including missed output."""
+    if machine_paused(_machine_of((pane_id,))):
+        return
     try:
         if _codex_status_for_pane(pane_id) in READY_STATUSES:
             text = read_pane_text(pane_id)
@@ -755,6 +906,17 @@ def run_scheduled_retry(pane_id: str, scheduled_at: float) -> None:
 def retry_scheduler() -> None:
     next_scan = 0.0
     while not STOP.is_set():
+        if kick_requested():
+            # The monitor thread may be blocked inside the event stream, so the
+            # scheduler also honours the manual kick.
+            clear_kick()
+            resume_paused_machines()
+        if SUSPENDED.is_set():
+            # The core is unreachable; every hc call would spawn another
+            # connect attempt, so the scheduler stays quiet until a kick.
+            if STOP.wait(1):
+                return
+            continue
         now = time.time()
         with STATE_LOCK:
             states = _load_pane_states(state_dir() / PANE_STATES_FILE)
@@ -923,13 +1085,17 @@ def monitor() -> int:
                 return
 
     threading.Thread(target=_stop_watchdog, name="stop-watchdog", daemon=True).start()
-    retry_delay = 1
+    attempts = 0
+    SUSPENDED.clear()
     try:
         while not STOP.is_set():
             connected_at: float | None = None
             try:
                 stream = event_stream()
                 connected_at = time.monotonic()
+                attempts = 0
+                SUSPENDED.clear()
+                write_connection_state("connected")
                 # Subscribe first, then reconcile the snapshot so a watched
                 # terminal created during startup cannot fall between the two.
                 reconcile_watched_panes()
@@ -948,10 +1114,31 @@ def monitor() -> int:
             if STOP.is_set() or herdr_app.stop_requested(directory):
                 break
             if connected_at is not None and time.monotonic() - connected_at >= 60:
-                retry_delay = 1
-            if STOP.wait(retry_delay):
+                attempts = 0
+            attempts += 1
+            if attempts > len(RECONNECT_DELAYS_SECONDS):
+                # Stop hammering: every retry spawns `hc`, which opens a new
+                # connection to the core (and, for a managed machine, an SSH
+                # login plus a lingering `herdr-core connect` on the far side).
+                SUSPENDED.set()
+                reason = (
+                    f"event stream unavailable after {len(RECONNECT_DELAYS_SECONDS)} "
+                    "attempts; manual kick required"
+                )
+                write_connection_state("suspended", attempt=attempts - 1, reason=reason)
+                log(f"hc event stream unavailable: {reason}")
+                if not wait_for_kick(directory):
+                    break
+                attempts = 0
+                continue
+            delay = RECONNECT_DELAYS_SECONDS[attempts - 1]
+            write_connection_state("reconnecting", attempt=attempts, next_at=time.time() + delay)
+            log(
+                f"hc event stream retry {attempts}/{len(RECONNECT_DELAYS_SECONDS)} "
+                f"in {delay:.0f}s"
+            )
+            if STOP.wait(delay):
                 break
-            retry_delay = min(retry_delay * 2, 30)
         return 0
     finally:
         try:
@@ -965,6 +1152,7 @@ def monitor() -> int:
 def start() -> int:
     directory = state_dir()
     herdr_app.clear_stop(directory)
+    clear_kick()
     lock_probe = herdr_app.FileLock(directory / "monitor.lock")
     if not lock_probe.acquire():
         print("Agent guard watcher is already running.")
@@ -1027,12 +1215,36 @@ def status() -> int:
         print(f"Agent guard watcher is running (pid {pid}).")
     else:
         print("Agent guard watcher is running.")
+    connection = read_connection_state()
+    if connection:
+        detail = f"attempt {connection.get('attempt', 0)}"
+        if connection.get("reason"):
+            detail += f", {connection['reason']}"
+        print(f"Connection: {connection.get('state', 'unknown')} ({detail}).")
+    return 0
+
+
+def kick() -> int:
+    """Manual kick: resume the suspended guard when the core is back."""
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    clear_kick()
+    request_kick()
+    pid = _watcher_running(directory)
+    if pid is None:
+        print("Agent guard watcher is not running; starting it.")
+        return start()
+    connection = read_connection_state()
+    if connection.get("state") == "suspended":
+        print(f"Manual kick requested; the watcher (pid {pid}) will reconnect now.")
+    else:
+        print(f"Manual kick requested; the watcher (pid {pid}) is running.")
     return 0
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2 or argv[1] not in {"start", "monitor", "stop", "status"}:
-        print("usage: guard.py {start|monitor|stop|status}", file=sys.stderr)
+    if len(argv) != 2 or argv[1] not in {"start", "monitor", "stop", "status", "kick"}:
+        print("usage: guard.py {start|monitor|stop|status|kick}", file=sys.stderr)
         return 2
     command = argv[1]
     if command == "start":
@@ -1041,6 +1253,8 @@ def main(argv: list[str]) -> int:
         return monitor()
     if command == "stop":
         return stop()
+    if command == "kick":
+        return kick()
     return status()
 
 

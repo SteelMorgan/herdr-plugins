@@ -300,6 +300,15 @@ class MonitorTests(unittest.TestCase):
                 self.waits += 1
                 return self.waits >= 2
 
+        class NoThread:
+            """Keep the stop-watchdog thread out of the shared STOP counter."""
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                pass
+
         snapshots = [
             [{"pane_id": "t7", "agent": "codex", "agent_status": "idle"}],
             [{"pane_id": "dev/t3", "agent": "dsh-tui", "agent_status": "idle"}],
@@ -312,6 +321,7 @@ class MonitorTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": directory}),
             patch.object(guard, "STOP", StopAfterTwoWaits()),
+            patch.object(guard.threading, "Thread", NoThread),
             patch.object(guard, "event_stream", side_effect=[fake_stream(), fake_stream()]) as stream,
             patch.object(guard, "agents_snapshot", side_effect=snapshots),
             patch.object(guard, "start_pane_watcher") as start_watcher,
