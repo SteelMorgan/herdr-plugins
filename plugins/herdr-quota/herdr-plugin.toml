@@ -2,7 +2,7 @@ id = "herdr.quota"
 name = "Herdr Quota"
 version = "0.3.0"
 min_herdr_version = "0.7.0"
-description = "Live usage for Codex, Kimi and Qwen plus DeepSeek API balance. Claude, MiMo and GLM are disabled."
+description = "Live usage for Codex and the Alibaba Token Plan via OmniRoute, plus DeepSeek API balance. Claude, MiMo, Kimi and GLM are disabled."
 platforms = ["linux", "macos"]
 
 [[panes]]
@@ -35,4 +35,5 @@ title = "Quota: configure DeepSeek securely"
 description = "Enter a DeepSeek key in a masked popup, validate it, and save it with mode 0600."
 command = ["/bin/sh", "bin/open-deepseek-config.sh"]
 
-# Alibaba quotas use Bailian CLI console auth; browser-cookie refresh is retired.
+# Alibaba quotas come from the internal OmniRoute gateway usage command
+# (/api/usage/om-usage); the Bailian CLI and browser-cookie paths are retired.

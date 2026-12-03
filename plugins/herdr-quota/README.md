@@ -1,7 +1,7 @@
 # Herdr Quota
 
-Live Herdr pane for Codex, Kimi and Qwen usage plus the DeepSeek API balance.
-Claude, MiMo and GLM are disabled at the owner's request. Disabled collector
+Live Herdr pane for Codex and Alibaba Token Plan usage plus the DeepSeek API balance.
+Claude, MiMo, Kimi and GLM are disabled at the owner's request. Disabled collector
 implementations and credentials remain available for explicit future re-enabling.
 
 ## MiMo (Token Plan; disabled)
@@ -64,27 +64,69 @@ plugins/herdr-quota/bin/capture-mimo-cookies.sh --stdin
 Secrets land in `plugins/herdr-quota/.secrets/mimo-web-session.json` (0600).
 When cookies are present the collector prefers them over `.env`.
 
-## Kimi support (enabled)
+## Kimi support (disabled)
 
-The Kimi collector is enabled. It reads the shared membership balance
-from the web `MembershipService/GetSubscriptionStats` endpoint and renders it
-as `monthly`, including the reset countdown. The browser-derived web credential
-is kept in `plugins/herdr-quota/.secrets/kimi-web-token.json`; that directory is
-ignored by Git, the file is mode `0600`, and an expired access token is rotated
-through Kimi's refresh endpoint without being logged. If the web credential is
-not available, the collector falls back to the optional `totalQuota` value
-from Kimi Code `/usages`.
+The Kimi collector is kept in source but is not scheduled: the Kimi subscription
+was cancelled, so it no longer appears in the dashboard or in quota snapshots.
+If it is re-enabled in the `refresh()` collector tuple, it reads the shared
+membership balance from the web `MembershipService/GetSubscriptionStats` endpoint
+and renders it as `monthly`, including the reset countdown. The browser-derived
+web credential is kept in `plugins/herdr-quota/.secrets/kimi-web-token.json`; that
+directory is ignored by Git, the file is mode `0600`, and an expired access token
+is rotated through Kimi's refresh endpoint without being logged. If the web
+credential is not available, the collector falls back to the optional
+`totalQuota` value from Kimi Code `/usages`.
 
-## Qwen / Alibaba Token Plan (enabled)
+## Alibaba Token Plan (enabled, via OmniRoute)
 
-The live collector uses the signed-in official Bailian CLI (`bl`), not browser
-cookies. Run `bl auth login --console --console-site international --no-browser`
-once to authorize. The collector calls `bl usage token-plan --console-region
-ap-southeast-1 --console-site international --output json` every dashboard refresh.
-Only reported quota windows are rendered; fractional spent ratios are multiplied
-by 100 and millisecond reset timestamps are converted to seconds. The monthly
-billing-cycle duration is not guessed. CLI credentials and raw errors are never
-exported. Existing browser collector helpers remain unused.
+The collector reads the plan quota from the internal OmniRoute gateway, which
+fronts the Alibaba coding plan — not from the Bailian CLI and not from browser
+cookies:
+
+```
+GET {OMNIROUTE_BASE_URL}/api/usage/om-usage?format=json
+Authorization: Bearer <OMNIROUTE_API_KEY>
+```
+
+`OMNIROUTE_BASE_URL` defaults to `https://omniroute.gbig.internal:20128`. The key
+is read from `ALIBABA_TOKEN_PLAN_API_KEY` first, because that is the key DSH and
+the gateway are configured with; `OMNIROUTE_API_KEY` overrides it when set.
+Without either, the collector falls back to the credential DSH holds in
+`~/.dsh/.credentials.yaml`, so a DSH-connected host needs no extra setup.
+
+The gateway fronts several connections of the same plan, so the panel renders
+one row per connection and never merges or averages them. The label is the first
+four characters of the `connectionId` — the usage command exposes no account
+names or e-mails — the bar is that connection's own `usedPercentage` (or
+`used`/`total`), and the countdown is its own ISO `resetAt`. The connection the
+gateway currently routes to comes first and is repeated in the details line with
+exact tokens (`▸ d1bd 2/200,000 routed`); the next line counts connections and
+how many are exhausted. If connections report different plan names, both are
+shown as reported. Window duration comes from the quota key (`session` → 5 hours,
+`week` → 7 days) instead of being guessed, so a monthly Token Plan window shows
+no pace factor. If the gateway answers with the terminal text form instead of
+JSON, the `NN% left` lines are parsed as a fallback.
+
+The gateway certificate is signed by the corporate root `gbig-era-root-ca`,
+which is absent from public trust bundles. That root is installed in the Windows
+`CurrentUser\Root` store and in the WSL `ca-certificates` bundle (2026-12-03), so
+the plugin config sets `OMNIROUTE_VERIFY_TLS=1` and verifies against the system
+store. On a host without the root, either point `OMNIROUTE_CA_FILE` at the PEM
+(or drop `omniroute-ca.pem` next to this plugin's `.env`), or leave verification
+off explicitly — the collector falls back to an unverified context rather than
+failing the panel.
+
+Two server-side permissions are required for this endpoint; without them the row
+shows the gateway's refusal and the key's own token counters:
+
+- the API key must have the usage command enabled (`allowUsageCommand`, the
+  `@@om-usage` toggle);
+- to read the provider's quota rather than only personal limits, the key needs
+  the `self:account-quota` scope. Without it the gateway returns
+  `provider: null` and only `/v1/me/status` data is available.
+
+CLI credentials and raw errors are never exported. The legacy `bl usage
+token-plan` path is kept as `_qwen_cli_collect()` for reference and is not called.
 
 ## GLM support (disabled)
 

@@ -12,6 +12,7 @@ import re
 import select
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,13 @@ QWEN_WEB_GATEWAY_URL = f"{QWEN_WEB_HOME}/data/api.json"
 QWEN_TEAM_PRODUCT_CODE = "sfm_tokenplanteams_dp_intl"
 QWEN_WEB_SESSION_PATH = Path(__file__).resolve().parents[1] / ".secrets" / "qwen-web-session.json"
 ZAI_QUOTA_URL = "https://api.z.ai/api/monitor/usage/quota/limit"
+# Internal OmniRoute gateway that fronts the Alibaba coding plan. The quota the
+# dashboard shows comes from its usage command, not from the Bailian CLI.
+OMNIROUTE_DEFAULT_BASE_URL = "https://omniroute.gbig.internal:20128"
+OMNIROUTE_USAGE_PATH = "/api/usage/om-usage"
+OMNIROUTE_SELF_STATUS_PATH = "/v1/me/status"
+OMNIROUTE_PROVIDER_HINTS = ("bcp", "bailian", "qwen")
+OMNIROUTE_CA_NAME = "omniroute-ca.pem"
 DSH_CREDENTIALS_PATH = Path.home() / ".dsh" / ".credentials.yaml"
 # Z.ai reports each window as a (unit, number) pair. Only units confirmed
 # against the live API are mapped; anything else keeps a raw label and no
@@ -99,13 +107,15 @@ class Store:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         # Claude is temporarily disabled at the owner's request.
-        # MiMo and GLM collectors stay in source but are disabled.
-        self.items = {name: Provider(name) for name in ("CODEX", "KIMI", "QWEN", "DEEPSEEK API")}
+        # MiMo, GLM and Kimi collectors stay in source but are disabled; Kimi was
+        # dropped from the roster because that subscription was cancelled.
+        self.items = {name: Provider(name) for name in ("CODEX", "QWEN", "DEEPSEEK API")}
 
     def put(self, provider: Provider) -> None:
         now = time.time()
         with self.lock:
-            previous = self.items[provider.name]
+            # A collector re-enabled later must not need a roster change.
+            previous = self.items.get(provider.name) or Provider(provider.name)
             if provider.status in ("ok", "depleted"):
                 provider.updated_at = now
             elif provider.status in ("error", "unsupported") and previous.updated_at and previous.status in ("ok", "depleted", "stale"):
@@ -1097,7 +1107,8 @@ def parse_alibaba_cli_usage(payload: object) -> Provider:
     return provider
 
 
-def qwen_collect() -> Provider:
+def _qwen_cli_collect() -> Provider:
+    """Legacy Bailian CLI path. Not used by the dashboard; kept for reference."""
     binary = find_binary("bl")
     if not binary:
         return Provider("QWEN", status="unconfigured", error="Bailian CLI missing")
@@ -1118,6 +1129,315 @@ def qwen_collect() -> Provider:
     except (OSError, ValueError):
         return Provider("QWEN", status="error", error="Bailian quota unavailable")
 
+
+def omni_route_settings() -> tuple[str, str | None]:
+    """Gateway base URL and the API key the plugin authenticates with."""
+    env = load_plugin_env()
+    base = os.environ.get("OMNIROUTE_BASE_URL") or env.get("OMNIROUTE_BASE_URL") or OMNIROUTE_DEFAULT_BASE_URL
+    token = None
+    # ALIBABA_TOKEN_PLAN_API_KEY is the key the gateway is actually configured
+    # with; OMNIROUTE_API_KEY stays as an override for another key.
+    for name in ("ALIBABA_TOKEN_PLAN_API_KEY", "OMNIROUTE_API_KEY"):
+        token = os.environ.get(name) or env.get(name)
+        if token:
+            break
+    if not token:
+        # Reuse the credential DSH itself uses for this gateway.
+        try:
+            for raw in DSH_CREDENTIALS_PATH.read_text(encoding="utf-8").splitlines():
+                match = re.match(r"\s*ALIBABA_TOKEN_PLAN_API_KEY:\s*(\S+)", raw)
+                if match:
+                    token = match.group(1).strip("'\"")
+                    break
+        except OSError:
+            token = None
+    return base.rstrip("/"), token
+
+
+def omni_route_tls_mode() -> tuple[str, Path | None]:
+    """How the gateway certificate is verified, and the CA file when used.
+
+    The gateway chains to ``gbig-era-root-ca`` — the internal cluster root, which
+    is absent from public trust bundles. Pointing OMNIROUTE_CA_FILE (or dropping
+    ``omniroute-ca.pem`` next to the plugin .env) keeps verification on without
+    disabling it; OMNIROUTE_VERIFY_TLS then falls back to the system store.
+    """
+    env = load_plugin_env()
+    configured = os.environ.get("OMNIROUTE_CA_FILE") or env.get("OMNIROUTE_CA_FILE")
+    candidates = [Path(configured).expanduser()] if configured else []
+    candidates.append(plugin_config_path().parent / OMNIROUTE_CA_NAME)
+    ca_file = next((path for path in candidates if path.is_file()), None)
+    if ca_file is not None:
+        return "ca", ca_file
+    raw = (os.environ.get("OMNIROUTE_VERIFY_TLS") or env.get("OMNIROUTE_VERIFY_TLS") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return "system", None
+    return "insecure", None
+
+
+def omni_route_tls_context() -> Any:
+    """Trust the corporate root that signs the gateway certificate.
+
+    Returns None for the default context (public roots plus the system store).
+    """
+    mode, ca_file = omni_route_tls_mode()
+    if mode == "ca" and ca_file is not None:
+        return ssl.create_default_context(cafile=str(ca_file))
+    if mode == "system":
+        return None
+    return ssl._create_unverified_context()
+
+
+def omni_route_get(url: str, token: str) -> str:
+    """Return the response body; both the JSON and the text form are valid."""
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json, text/plain",
+            "User-Agent": "herdr-quota/0.1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=USAGE_RESPONSE_TIMEOUT_SECONDS,
+                                context=omni_route_tls_context()) as response:
+        return response.read().decode("utf-8", "replace")
+
+
+def omni_route_window_minutes(label: str) -> int | None:
+    lowered = label.lower()
+    if "session" in lowered or "5h" in lowered:
+        return 300
+    if "week" in lowered:
+        return 10080
+    return None
+
+
+def omni_route_window(label: str, quota: object) -> Window | None:
+    """Map one gateway quota entry onto a dashboard window.
+
+    The label is built by the caller: quotas are reported per connection, so the
+    connection tag has to stay on the row instead of the plan's display name.
+    """
+    if not isinstance(quota, dict) or quota.get("unlimited") is True:
+        return None
+    percent = parse_ratio_percent(quota.get("usedPercentage"))
+    used = parse_quota_float(quota.get("used"))
+    total = parse_quota_float(quota.get("total"))
+    if percent is None and used is not None and total and total > 0:
+        percent = max(0, min(100, round(used / total * 100)))
+    if percent is None and used is not None and 0 <= used <= 100:
+        percent = max(0, min(100, round(used)))
+    if percent is None:
+        remaining_percent = parse_quota_float(quota.get("remainingPercentage"))
+        if remaining_percent is not None:
+            percent = max(0, min(100, round(100 - remaining_percent)))
+    if percent is None:
+        remaining = parse_quota_float(quota.get("remaining"))
+        if remaining is not None and 0 <= remaining <= 100:
+            percent = max(0, min(100, round(100 - remaining)))
+    if percent is None:
+        return None
+    resets_at = iso_epoch(quota["resetAt"]) if isinstance(quota.get("resetAt"), str) else None
+    return Window(label, percent, resets_at, omni_route_window_minutes(label))
+
+
+def omni_route_tag(connection_id: str, width: int = 4) -> str:
+    """Short handle for one gateway connection; the id is all the payload gives."""
+    digits = re.sub(r"[^0-9a-z]", "", (connection_id or "").lower())
+    return digits[:width] or "conn"
+
+
+def omni_route_short_window(label: str) -> str:
+    """Two-letter window tag for blocks where one connection has several quotas."""
+    lowered = label.lower()
+    for marker, short in (("month", "mo"), ("week", "wk"), ("day", "dy"), ("hour", "hr"), ("session", "hr")):
+        if marker in lowered:
+            return short
+    return omni_route_tag(lowered, 2)
+
+
+def omni_route_connections(payload: object) -> list[dict[str, Any]]:
+    """Every connection the gateway reports, the one it routes to first.
+
+    The usage command exposes no account names or e-mails, only connection ids,
+    so nothing is merged or averaged: each connection keeps the quota and the
+    reset time the gateway reports for it.
+    """
+    if not isinstance(payload, dict):
+        return []
+    single = payload.get("provider") if isinstance(payload.get("provider"), dict) else None
+    entries = ([single] if single else []) + [
+        entry for entry in payload.get("providers") or [] if isinstance(entry, dict)
+    ]
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        key = str(entry.get("connectionId") or len(unique))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(entry)
+    matching = [
+        entry for entry in unique
+        if any(hint in str(entry.get("provider") or "").lower() for hint in OMNIROUTE_PROVIDER_HINTS)
+    ]
+    chosen = matching or unique
+    selected_id = str(single.get("connectionId") or "") if single else ""
+    if not selected_id or len(chosen) < 2:
+        return chosen
+    first = [entry for entry in chosen if str(entry.get("connectionId") or "") == selected_id]
+    rest = [entry for entry in chosen if str(entry.get("connectionId") or "") != selected_id]
+    return first + rest
+
+
+def parse_omni_route_text(text: str) -> list[Window]:
+    """Fallback parser for the terminal form: label, "NN% left", reset line."""
+    windows: list[Window] = []
+    lines = [line.strip() for line in text.splitlines()]
+    skip = {"", "Plan", "Usage", "Provider quota", "Personal quota"}
+    for index, line in enumerate(lines):
+        match = re.match(r"^(\d{1,3})% left$", line)
+        if not match or index == 0:
+            continue
+        label = lines[index - 1]
+        if label in skip:
+            continue
+        resets_at = None
+        reset_line = lines[index + 1] if index + 1 < len(lines) else ""
+        reset_match = re.search(r"reset in (?:(?P<days>\d+)d )?(?:(?P<hours>\d+)h )?(?P<minutes>\d+)m", reset_line)
+        if reset_match:
+            seconds = (int(reset_match.group("days") or 0) * 86400
+                       + int(reset_match.group("hours") or 0) * 3600
+                       + int(reset_match.group("minutes") or 0) * 60)
+            resets_at = int(time.time()) + seconds
+        windows.append(Window(
+            label, max(0, min(100, 100 - int(match.group(1)))), resets_at,
+            omni_route_window_minutes(label),
+        ))
+    return windows
+
+
+def omni_route_self_status(base: str, token: str, provider: Provider) -> None:
+    """Attach the key's own token consumption, readable without extra scopes."""
+    try:
+        payload = json.loads(omni_route_get(f"{base}{OMNIROUTE_SELF_STATUS_PATH}", token))
+    except Exception:
+        return
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return
+    grouped: dict[int, list[str]] = {}
+    for label, key in (("today", "daily"), ("week", "weekly"), ("month", "tokens")):
+        period = usage.get(key)
+        if not isinstance(period, dict):
+            continue
+        tokens = period.get("tokens") if key != "tokens" else period
+        total = parse_quota_int(tokens.get("total") or tokens.get("totalTokens")) if isinstance(tokens, dict) else None
+        if total:
+            grouped.setdefault(total, []).append(label)
+    for total, labels in grouped.items():
+        provider.details.append(f"key {'/'.join(labels)}: {total / 1_000_000:.2f}M tokens")
+
+
+def _qwen_collect_once(base: str, token: str) -> Provider:
+    """Alibaba Token Plan quota as the internal OmniRoute gateway reports it."""
+    provider = Provider("QWEN", plan="Alibaba Token Plan · OmniRoute")
+    try:
+        body = omni_route_get(f"{base}{OMNIROUTE_USAGE_PATH}?format=json", token)
+    except urllib.error.HTTPError as exc:
+        detail = "usage command disabled for this key" if exc.code == 403 else f"HTTP {exc.code}"
+        provider.status, provider.error = "error", f"OmniRoute: {detail}"
+        omni_route_self_status(base, token, provider)
+        return provider
+    except Exception as exc:
+        provider.status, provider.error = "error", f"OmniRoute unreachable: {exc}"
+        return provider
+
+    windows: list[Window] = []
+    payload: object = None
+    selected_depleted = False
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        windows = parse_omni_route_text(body)
+    if isinstance(payload, dict):
+        if payload.get("allowed") is False:
+            provider.status, provider.error = "error", "OmniRoute: usage command refused"
+            omni_route_self_status(base, token, provider)
+            return provider
+        connections = omni_route_connections(payload)
+        single = payload.get("provider") if isinstance(payload.get("provider"), dict) else None
+        selected_id = str(single.get("connectionId") or "") if single else ""
+        plans: list[str] = []
+        used_tags: set[str] = set()
+        exhausted = 0
+        selected_usage: tuple[str, float, float] | None = None
+        for index, connection in enumerate(connections):
+            quotas = connection.get("quotas")
+            if not isinstance(quotas, dict):
+                continue
+            connection_id = str(connection.get("connectionId") or "")
+            tag = omni_route_tag(connection_id or f"conn{index + 1}")
+            while tag in used_tags:
+                tag = omni_route_tag(connection_id or f"conn{index + 1}", len(tag) + 1)
+            used_tags.add(tag)
+            plan = connection.get("plan")
+            if isinstance(plan, str) and plan.strip() and plan.strip() not in plans:
+                plans.append(plan.strip())
+            built: list[tuple[Window, dict[str, Any]]] = []
+            for quota_key, quota in quotas.items():
+                window = omni_route_window(str(quota_key), quota)
+                if window is not None and isinstance(quota, dict):
+                    built.append((window, quota))
+            for window, quota in built:
+                # One row per connection: the tag is what tells accounts apart.
+                window.label = tag if len(built) == 1 else (
+                    f"{tag} {omni_route_short_window(str(quota.get('displayName') or window.label))}"
+                )
+                windows.append(window)
+            if not built:
+                continue
+            if any(window.used_percent >= 100 for window, _ in built):
+                exhausted += 1
+            if connection_id == selected_id or (not selected_id and index == 0):
+                selected_depleted = any(window.used_percent >= 100 for window, _ in built)
+                used = parse_quota_float(built[0][1].get("used"))
+                total = parse_quota_float(built[0][1].get("total"))
+                if used is not None and total:
+                    selected_usage = (tag, used, total)
+        if plans:
+            # Differing plan names are shown as reported, never collapsed.
+            provider.plan = f"{' / '.join(plans)} · OmniRoute"
+        if selected_usage:
+            tag, used, total = selected_usage
+            routed = " routed" if len(connections) > 1 else ""
+            provider.details.append(f"▸ {tag} {used:,.0f}/{total:,.0f}{routed}")
+        if len(connections) > 1:
+            counts = f"{len(connections)} connections"
+            if exhausted:
+                counts += f" · {exhausted} exhausted"
+            provider.details.append(counts)
+
+    if windows:
+        provider.windows = windows
+        provider.status = "depleted" if selected_depleted else "ok"
+        return provider
+
+    provider.status = "empty"
+    provider.error = "OmniRoute: no quota; enable @@om-usage for this key"
+    omni_route_self_status(base, token, provider)
+    return provider
+
+
+def qwen_collect() -> Provider:
+    base, token = omni_route_settings()
+    if not token:
+        return Provider(
+            "QWEN",
+            status="unconfigured",
+            error="set ALIBABA_TOKEN_PLAN_API_KEY (or OMNIROUTE_API_KEY) in .env",
+        )
+    return collect_with_retry(lambda: _qwen_collect_once(base, token))
 
 
 def plugin_config_path() -> Path:
@@ -1874,8 +2194,15 @@ def render(store: Store, refreshing: bool) -> tuple[int, int, int] | None:
             lines.append("│ " + TEXT + truncate(content, inner).ljust(inner) + MUTED + " │")
         # Weekly first (habit); MiMo weekly is derived as month/4.
         window_order = {"weekly": 0, "monthly": 1, "5 hour": 2, "5 day": 3}
-        ordered_windows = sorted(provider.windows, key=lambda window: (window_order.get(window.label, 4), window.label))
-        for window in ordered_windows[:3]:
+        if provider.name == "QWEN":
+            # Qwen is one row per OmniRoute connection, already in gateway order:
+            # the routed connection stays first and is never sorted away.
+            ordered_windows = list(provider.windows)
+        else:
+            ordered_windows = sorted(
+                provider.windows, key=lambda window: (window_order.get(window.label, 4), window.label))
+        limit = 8 if provider.name == "QWEN" else 3
+        for window in ordered_windows[:limit]:
             compact = inner < 35
             reset, reset_width = format_window_reset(window, compact)
             if compact:
@@ -1886,6 +2213,10 @@ def render(store: Store, refreshing: bool) -> tuple[int, int, int] | None:
                 bar_width = max(1, inner - 17 - reset_width)
                 row = f"{window.label:<8} {bar(window.used_percent, bar_width)}  {window.used_percent:>3}%  {MUTED}{reset:>{reset_width}}{RESET}{BG}"
             lines.append("│ " + TEXT + row + MUTED + " │")
+        hidden = len(ordered_windows) - limit
+        if hidden > 0:
+            # Never let the cap hide a window silently.
+            lines.append("│ " + MUTED + truncate(f"… +{hidden} more", inner).ljust(inner) + " │")
         for detail in provider.details[:2]:
             lines.append("│ " + TEXT + truncate(detail, inner).ljust(inner) + MUTED + " │")
         if provider.error:
@@ -1949,7 +2280,7 @@ def refresh(store: Store, flag: list[bool]) -> None:
         codex_collect,
         # claude_collect,  # Temporarily disabled at the owner's request.
         # mimo_collect,  # Disabled at the owner's request.
-        kimi_collect,
+        # kimi_collect,  # Disabled at the owner's request: the Kimi subscription was cancelled.
         qwen_collect,
         # glm_collect,  # Disabled while this subscription is not monitored.
         deepseek_collect,
@@ -1973,12 +2304,18 @@ def refresh(store: Store, flag: list[bool]) -> None:
 
 def diagnose() -> int:
     env = load_plugin_env()
+    base, token = omni_route_settings()
+    tls_mode, ca_file = omni_route_tls_mode()
     checks = {
         "codex": find_binary("codex") or "missing",
         "claude": "disabled by owner",
         "mimo": "disabled by owner",
-        "kimi_cli": find_binary("kimi") or "missing",
-        "alibaba_cli": find_binary("bl") or "missing",
+        "kimi": "disabled by owner",
+        "omniroute_url": base,
+        "omniroute_key": "configured" if token else "missing",
+        "omniroute_tls": (
+            f"custom CA ({ca_file.name})" if tls_mode == "ca" and ca_file is not None
+            else "system store" if tls_mode == "system" else "verification disabled"),
         "deepseek_key": "configured" if os.environ.get("DEEPSEEK_API_KEY") or env.get("DEEPSEEK_API_KEY") else "missing",
         "plugin_config": os.environ.get("HERDR_PLUGIN_CONFIG_DIR", "not provided"),
     }
